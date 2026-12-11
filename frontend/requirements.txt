@@ -1,0 +1,5 @@
+# ── Frontend (Gradio) ──────────────────────────
+gradio==5.25.2
+
+# ── HTTP İstekleri (Gradio → Backend) ──────────
+httpx==0.28.1

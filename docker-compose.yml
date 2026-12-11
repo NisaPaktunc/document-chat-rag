@@ -66,9 +66,12 @@ services:
       backend:
         condition: service_healthy
 
-    # Frontend'in backend'e erişmesi için
+    # Frontend'in backend'e erişmesi için. API_KEY, Compose tarafından
+    # proje kökündeki .env dosyasından okunur (backend ile aynı değer).
+    # GOOGLE_API_KEY frontend'e bilerek verilmez.
     environment:
       - BACKEND_URL=http://backend:8000
+      - API_KEY=${API_KEY:-}
 
     # Sağlık kontrolü
     healthcheck:

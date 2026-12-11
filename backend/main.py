@@ -5,41 +5,54 @@ REST API endpoint'lerini tanımlar. Doküman yükleme, soru-cevap (RAG),
 doküman özetleme, streaming ve sohbet işlevlerini HTTP üzerinden sunar.
 
 Endpoint'ler:
-  POST   /upload      → Birden fazla dosya yükleme (TXT, PDF, DOC, DOCX)
-  POST   /ask         → Soru-cevap (RAG zinciri ile)
-  POST   /chat        → Sohbet geçmişi ile soru-cevap
-  POST   /summarize   → Doküman özetleme (belirli veya tümü)
-  POST   /stream      → Streaming yanıt (SSE, token token)
-  GET    /documents   → Yüklü doküman listesi
-  DELETE /documents   → Tüm koleksiyonu silme
-  GET    /health      → Sistem sağlık kontrolü
+  POST   /upload                      → Birden fazla dosya yükleme (TXT, PDF, DOC, DOCX)
+  POST   /ask                         → Soru-cevap (RAG zinciri ile)
+  POST   /chat                        → Sohbet geçmişi ile soru-cevap
+  POST   /summarize                   → Doküman özetleme (belirli veya tüm aktif dokümanlar)
+  POST   /stream                      → Streaming yanıt (düz metin, parça parça)
+  POST   /suggest_questions           → Doküman için soru önerileri
+  GET    /documents                   → Yüklü doküman listesi (+ aktiflik durumu)
+  DELETE /documents                   → Tüm koleksiyonu silme
+  DELETE /documents/{filename}        → Tek dokümanı silme
+  POST   /toggle_document/{filename}  → Dokümanı aktif/pasif yapma
+  GET    /preview/{filename}          → Doküman önizlemesi
+  GET    /health                      → Sistem sağlık kontrolü (kimlik doğrulamasız)
 
-Genel özellikler:
-  • CORS middleware (frontend erişimi)
-  • Dosya boyutu limiti: 10 MB / dosya
-  • Geçici dosya yönetimi (işlem sonrası otomatik silme)
-  • Yapılandırılmış loglama
-  • HTTPException ile ayrıntılı hata mesajları
+Notlar:
+  • Endpoint'ler bilinçli olarak `async def` DEĞİL, düz `def` olarak
+    tanımlıdır. Gemini ve ChromaDB çağrıları engelleyici (blocking)
+    olduğundan FastAPI bunları thread pool'da çalıştırır; böylece uzun
+    bir istek diğer istekleri kilitlemez.
+  • API_KEY ortam değişkeni tanımlıysa /health dışındaki her istek
+    "X-API-Key" başlığını gerektirir.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import secrets
 import shutil
 import tempfile
 import time
 from typing import List, Optional
 
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from config import BACKEND_HOST, BACKEND_PORT
-from document_processor import DocumentProcessor
-from vector_store import VectorStore
+from config import (
+    API_KEY,
+    BACKEND_HOST,
+    BACKEND_PORT,
+    BACKEND_RELOAD,
+    CORS_ORIGINS,
+    MAX_FILE_SIZE_MB,
+)
+from document_processor import DocumentProcessor, DocumentReadError, SUPPORTED_EXTENSIONS
 from rag_chain import RAGChain
+from vector_store import VectorStore
 
 # ── Loglama ─────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -50,8 +63,20 @@ logging.basicConfig(
 logger = logging.getLogger("main")
 
 # ── Sabitler ────────────────────────────────────────────────────────
-MAX_FILE_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MB
-ALLOWED_EXTENSIONS: set = {".txt", ".pdf", ".doc", ".docx"}
+MAX_FILE_SIZE_BYTES: int = MAX_FILE_SIZE_MB * 1024 * 1024
+ALLOWED_EXTENSIONS: set = set(SUPPORTED_EXTENSIONS)
+NO_DOCUMENTS_MESSAGE = "Henüz hiç doküman yüklenmemiş. Önce /upload ile doküman yükleyin."
+
+
+# ── Kimlik Doğrulama ────────────────────────────────────────────────
+
+def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+    """API_KEY tanımlıysa X-API-Key başlığını doğrular."""
+    if not API_KEY:
+        return
+    if not x_api_key or not secrets.compare_digest(x_api_key, API_KEY):
+        raise HTTPException(status_code=401, detail="Geçersiz veya eksik API anahtarı (X-API-Key).")
+
 
 # ── FastAPI Uygulaması ──────────────────────────────────────────────
 
@@ -63,24 +88,35 @@ app = FastAPI(
         "Yanıtlar Google Gemini tarafından, dokümanlarınızdaki "
         "bilgilere dayanarak üretilir."
     ),
-    version="3.0.0",
+    version="3.1.0",
 )
 
-# ── CORS Middleware ─────────────────────────────────────────────────
-# Frontend (Gradio veya herhangi bir istemci) farklı porttan
-# bağlanabilsin diye tüm origin'lere izin veriyoruz.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Gradio frontend backend'e sunucu tarafından bağlandığı için CORS
+# gerekmez. Tarayıcıdan doğrudan erişim gerekiyorsa CORS_ORIGINS ile
+# izin verilen origin'ler açıkça listelenir.
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Content-Type", "X-API-Key"],
+    )
+
+if not API_KEY:
+    logger.warning(
+        "API_KEY tanımlı değil — API kimlik doğrulamasız çalışıyor. "
+        "Sunucuyu herkese açık bir ağda çalıştırmadan önce API_KEY belirleyin."
+    )
 
 # ── Uygulama Durumu (Singleton) ────────────────────────────────────
 doc_processor = DocumentProcessor()
 vector_store = VectorStore()
 rag_chain = RAGChain(vector_store=vector_store)
+
+_start_time = time.time()
+
+auth = [Depends(require_api_key)]
 
 
 # =====================================================================
@@ -88,79 +124,71 @@ rag_chain = RAGChain(vector_store=vector_store)
 # =====================================================================
 
 class AskRequest(BaseModel):
-    """POST /ask isteği için gövde modeli."""
-    question: str = Field(..., min_length=1, description="Sorulacak soru")
+    question: str = Field(..., min_length=1, max_length=4000, description="Sorulacak soru")
     k: int = Field(default=5, ge=1, le=20, description="Getirilecek chunk sayısı")
 
 
 class AskResponse(BaseModel):
-    """POST /ask yanıt modeli."""
     answer: str
     sources: List[str]
     chunks_used: int
 
 
+class ChatMessage(BaseModel):
+    role: str = Field(..., pattern="^(user|assistant)$")
+    content: str
+
+
 class ChatRequest(BaseModel):
-    """POST /chat isteği için gövde modeli."""
-    question: str = Field(..., min_length=1)
-    history: List[dict] = Field(default_factory=list)
+    question: str = Field(..., min_length=1, max_length=4000)
+    history: List[ChatMessage] = Field(default_factory=list)
     k: int = Field(default=5, ge=1, le=20)
 
 
 class ChatResponse(BaseModel):
-    """POST /chat yanıt modeli."""
     answer: str
     sources: List[str]
     history: List[dict]
 
 
 class SummarizeRequest(BaseModel):
-    """POST /summarize isteği için gövde modeli."""
     document_name: Optional[str] = Field(
         default=None,
-        description="Özetlenecek doküman adı. Boş bırakılırsa tüm dokümanlar özetlenir.",
+        description="Özetlenecek doküman adı. Boş bırakılırsa tüm aktif dokümanlar özetlenir.",
     )
 
 
+class SuggestRequest(BaseModel):
+    document_name: str = Field(..., min_length=1)
+
+
 class UploadResponse(BaseModel):
-    """POST /upload yanıt modeli."""
     status: str
     files_processed: int
     chunks_added: int
+    errors: List[str] = Field(default_factory=list)
 
 
 class HealthResponse(BaseModel):
-    """GET /health yanıt modeli."""
     status: str
     total_documents: int
     total_chunks: int
     uptime_seconds: float
 
 
-# ── Uygulama başlangıç zamanı (uptime hesabı için) ─────────────────
-_start_time = time.time()
-
-
 # =====================================================================
 # YARDIMCI FONKSİYONLAR
 # =====================================================================
 
-def _validate_file(file: UploadFile) -> str:
-    """
-    Yüklenen dosyanın uzantısını ve boyutunu doğrular.
+def _safe_filename(filename: Optional[str]) -> str:
+    """Dosya adından dizin kısmını atar (ör. '../../x.pdf' → 'x.pdf')."""
+    name = os.path.basename((filename or "").replace("\\", "/")).strip()
+    return name or "bilinmeyen_dosya"
 
-    Args:
-        file: FastAPI UploadFile nesnesi.
 
-    Returns:
-        Dosya uzantısı (küçük harfle, ör. ".pdf").
-
-    Raises:
-        HTTPException 400: Uzantı desteklenmiyorsa.
-        HTTPException 413: Dosya boyutu 10 MB'ı aşıyorsa.
-    """
-    # Uzantı kontrolü
-    ext = os.path.splitext(file.filename or "")[1].lower()
+def _validate_file(file: UploadFile, filename: str) -> str:
+    """Uzantı ve boyut doğrulaması yapar; uzantıyı döndürür."""
+    ext = os.path.splitext(filename)[1].lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
@@ -170,38 +198,30 @@ def _validate_file(file: UploadFile) -> str:
             ),
         )
 
-    # Boyut kontrolü — dosyayı okuyup boyutunu kontrol et
-    file.file.seek(0, 2)  # Dosya sonuna git
-    file_size = file.file.tell()  # Mevcut konum = dosya boyutu
-    file.file.seek(0)  # Başa geri dön
+    file.file.seek(0, 2)
+    file_size = file.file.tell()
+    file.file.seek(0)
 
     if file_size > MAX_FILE_SIZE_BYTES:
-        size_mb = file_size / (1024 * 1024)
         raise HTTPException(
             status_code=413,
             detail=(
-                f"Dosya boyutu çok büyük: {size_mb:.1f} MB. "
-                f"Maksimum dosya boyutu: {MAX_FILE_SIZE_BYTES // (1024 * 1024)} MB."
+                f"Dosya boyutu çok büyük: {file_size / (1024 * 1024):.1f} MB. "
+                f"Maksimum dosya boyutu: {MAX_FILE_SIZE_MB} MB."
             ),
         )
-
+    if file_size == 0:
+        raise HTTPException(status_code=400, detail="Dosya boş.")
     return ext
 
 
 def _save_temp_file(file: UploadFile, ext: str) -> str:
-    """
-    UploadFile'ı geçici bir dosyaya kaydeder.
-
-    Returns:
-        Geçici dosyanın tam yolu.
-    """
     with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
         shutil.copyfileobj(file.file, tmp)
         return tmp.name
 
 
 def _cleanup_temp_files(paths: List[str]) -> None:
-    """Geçici dosyaları güvenli biçimde siler."""
     for path in paths:
         try:
             if path and os.path.exists(path):
@@ -210,77 +230,37 @@ def _cleanup_temp_files(paths: List[str]) -> None:
             logger.warning("Geçici dosya silinemedi: %s — %s", path, e)
 
 
-def _get_chunks_for_document(document_name: str) -> List[dict]:
-    """
-    Belirli bir dokümanın chunk'larını ChromaDB'den getirir.
+def _require_documents() -> None:
+    if vector_store.count() == 0:
+        raise HTTPException(status_code=400, detail=NO_DOCUMENTS_MESSAGE)
 
-    Args:
-        document_name: Filtrelenecek doküman adı.
 
-    Returns:
-        {"text": ..., "metadata": ...} formatında dict listesi.
-    """
-    all_data = vector_store.collection.get(
-        where={"source": document_name},
-        include=["documents", "metadatas"],
+def _require_document(filename: str) -> None:
+    if filename not in vector_store.get_document_list():
+        raise HTTPException(status_code=404, detail=f"'{filename}' adlı doküman bulunamadı.")
+
+
+def _server_error(action: str, exc: Exception) -> HTTPException:
+    """Hatayı ayrıntısıyla loglar; istemciye genel bir mesaj döndürür."""
+    logger.error("%s hatası: %s", action, exc, exc_info=True)
+    return HTTPException(
+        status_code=500,
+        detail=f"{action} sırasında bir hata oluştu. Ayrıntılar sunucu loglarında.",
     )
-
-    chunks = []
-    for doc, meta in zip(
-        all_data.get("documents", []),
-        all_data.get("metadatas", []),
-    ):
-        chunks.append({"text": doc, "metadata": meta or {}})
-
-    return chunks
-
-
-def _get_all_chunks() -> List[dict]:
-    """
-    Tüm chunk'ları ChromaDB'den getirir.
-
-    Returns:
-        {"text": ..., "metadata": ...} formatında dict listesi.
-    """
-    all_data = vector_store.collection.get(
-        include=["documents", "metadatas"],
-    )
-
-    chunks = []
-    for doc, meta in zip(
-        all_data.get("documents", []),
-        all_data.get("metadatas", []),
-    ):
-        chunks.append({"text": doc, "metadata": meta or {}})
-
-    return chunks
 
 
 # =====================================================================
 # ENDPOINT'LER
 # =====================================================================
 
-# ── 1) POST /upload — Birden Fazla Dosya Yükleme ───────────────────
-
-@app.post(
-    "/upload",
-    response_model=UploadResponse,
-    tags=["Doküman"],
-    summary="Birden fazla dosya yükle",
-)
-async def upload_documents(files: List[UploadFile] = File(...)):
+@app.post("/upload", response_model=UploadResponse, tags=["Doküman"],
+          summary="Birden fazla dosya yükle", dependencies=auth)
+def upload_documents(files: List[UploadFile] = File(...)):
     """
-    Bir veya birden fazla dosyayı yükler, işler ve vektör veritabanına kaydeder.
+    Dosyaları doğrular, işler ve vektör veritabanına kaydeder.
 
-    **Desteklenen formatlar:** .txt, .pdf, .doc, .docx
-    **Maksimum dosya boyutu:** 10 MB / dosya
-
-    Her dosya şu adımlardan geçer:
-    1. Uzantı ve boyut doğrulaması
-    2. Geçici dosyaya kaydetme
-    3. DocumentProcessor ile metin çıkarma ve chunk'lama
-    4. VectorStore ile embedding üretme ve ChromaDB'ye kaydetme
-    5. Geçici dosyanın silinmesi
+    Aynı adla daha önce yüklenmiş bir doküman varsa yenisiyle
+    değiştirilir (mükerrer chunk oluşmaz).
     """
     if not files:
         raise HTTPException(status_code=400, detail="En az bir dosya yüklemelisiniz.")
@@ -294,302 +274,154 @@ async def upload_documents(files: List[UploadFile] = File(...)):
 
     try:
         for file in files:
-            filename = file.filename or "bilinmeyen_dosya"
+            filename = _safe_filename(file.filename)
 
-            # ── Doğrulama ──
             try:
-                ext = _validate_file(file)
+                ext = _validate_file(file, filename)
             except HTTPException as e:
                 errors.append(f"'{filename}': {e.detail}")
                 logger.warning("Dosya reddedildi — %s: %s", filename, e.detail)
                 continue
 
-            # ── Geçici dosyaya kaydet ──
             try:
                 tmp_path = _save_temp_file(file, ext)
                 temp_paths.append(tmp_path)
-            except Exception as e:
-                errors.append(f"'{filename}': Dosya kaydedilemedi — {e}")
-                logger.error("Dosya kayıt hatası — %s: %s", filename, e)
-                continue
 
-            # ── Dokümanı işle ──
-            try:
                 chunks = doc_processor.process_file(tmp_path)
+                if not chunks:
+                    errors.append(f"'{filename}': Dosyadan metin çıkarılamadı.")
+                    continue
 
-                # source metadata'sını orijinal dosya adıyla güncelle
                 for chunk in chunks:
                     chunk["source"] = filename
                     chunk["active"] = True
 
-                added = vector_store.add_documents(chunks)
+                added = vector_store.replace_document(filename, chunks)
                 total_chunks_added += added
                 files_processed += 1
-
-                logger.info(
-                    "✅ '%s' işlendi: %d chunk eklendi", filename, added
-                )
+                logger.info("✅ '%s' işlendi: %d chunk eklendi", filename, added)
+            except DocumentReadError as e:
+                errors.append(f"'{filename}': {e}")
+                logger.warning("Okuma hatası — %s: %s", filename, e)
             except Exception as e:
-                errors.append(f"'{filename}': İşleme hatası — {e}")
+                errors.append(f"'{filename}': İşlenirken bir hata oluştu.")
                 logger.error("İşleme hatası — %s: %s", filename, e, exc_info=True)
-
     finally:
-        # ── Geçici dosyaları temizle ──
         _cleanup_temp_files(temp_paths)
 
-    # ── Sonuç ──
     if files_processed == 0 and errors:
         raise HTTPException(
             status_code=400,
             detail=f"Hiçbir dosya işlenemedi. Hatalar: {'; '.join(errors)}",
         )
 
-    if errors:
-        logger.warning(
-            "Kısmi başarı: %d/%d dosya işlendi. Hatalar: %s",
-            files_processed, len(files), "; ".join(errors),
-        )
-
-    logger.info(
-        "Yükleme tamamlandı: %d dosya, %d chunk eklendi",
-        files_processed, total_chunks_added,
-    )
-
     return UploadResponse(
-        status="success",
+        status="success" if not errors else "partial",
         files_processed=files_processed,
         chunks_added=total_chunks_added,
+        errors=errors,
     )
 
 
-# ── 2) POST /ask — Soru-Cevap (RAG) ───────────────────────────────
-
-@app.post(
-    "/ask",
-    response_model=AskResponse,
-    tags=["RAG"],
-    summary="Soru sor (RAG)",
-)
-async def ask_question(request: AskRequest):
-    """
-    Kullanıcı sorusunu RAG zinciri ile yanıtlar.
-
-    1. Vektör veritabanında semantik arama yapılır (k adet chunk).
-    2. Bulunan chunk'lar bağlam olarak Gemini'ye gönderilir.
-    3. Yanıt ve kaynak referansları döndürülür.
-    """
-    if vector_store.count() == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Henüz hiç doküman yüklenmemiş. Önce /upload ile doküman yükleyin.",
-        )
-
+@app.post("/ask", response_model=AskResponse, tags=["RAG"],
+          summary="Soru sor (RAG)", dependencies=auth)
+def ask_question(request: AskRequest):
+    """Aktif dokümanlarda semantik arama yapar ve Gemini ile yanıtlar."""
+    _require_documents()
     logger.info("Soru alındı: '%s' (k=%d)", request.question[:80], request.k)
+    try:
+        chunks = vector_store.similarity_search(query=request.question, k=request.k)
+        result = rag_chain.generate_answer(request.question, chunks)
+    except Exception as e:
+        raise _server_error("Yanıt üretimi", e)
+    return AskResponse(answer=result["answer"], sources=result["sources"], chunks_used=len(chunks))
+
+
+@app.post("/chat", response_model=ChatResponse, tags=["RAG"],
+          summary="Sohbet geçmişi ile soru sor", dependencies=auth)
+def chat_with_history(request: ChatRequest):
+    """Sohbet geçmişini dikkate alarak soruyu yanıtlar."""
+    _require_documents()
+    history = [m.model_dump() for m in request.history]
+    try:
+        chunks = vector_store.similarity_search(query=request.question, k=request.k)
+        result = rag_chain.chat_with_history(request.question, history, chunks)
+    except Exception as e:
+        raise _server_error("Sohbet yanıtı", e)
+    return ChatResponse(**result)
+
+
+@app.post("/summarize", tags=["RAG"], summary="Doküman özetle", dependencies=auth)
+def summarize_document(request: SummarizeRequest):
+    """
+    `document_name` verilirse o dokümanı (pasif olsa bile), verilmezse
+    tüm **aktif** dokümanları özetler.
+    """
+    _require_documents()
+    if request.document_name:
+        _require_document(request.document_name)
+        chunks = vector_store.get_chunks(source=request.document_name)
+    else:
+        chunks = vector_store.get_chunks(active_only=True)
+
+    if not chunks:
+        raise HTTPException(status_code=404, detail="Özetlenecek aktif doküman bulunamadı.")
 
     try:
-        # Vektör arama
-        retrieved_chunks = vector_store.similarity_search(
-            query=request.question,
-            k=request.k,
-        )
-
-        # RAG ile yanıt üret
-        result = rag_chain.generate_answer(
-            question=request.question,
-            retrieved_chunks=retrieved_chunks,
-        )
-
-        return AskResponse(
-            answer=result["answer"],
-            sources=result["sources"],
-            chunks_used=len(retrieved_chunks),
-        )
+        return {"summary": rag_chain.summarize_document(chunks)}
     except Exception as e:
-        logger.error("Soru yanıtlama hatası: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Yanıt üretilemedi: {e}")
+        raise _server_error("Özetleme", e)
 
 
-# ── 3) POST /chat — Sohbet Geçmişi ile Soru-Cevap ─────────────────
-
-@app.post(
-    "/chat",
-    response_model=ChatResponse,
-    tags=["RAG"],
-    summary="Sohbet geçmişi ile soru sor",
-)
-async def chat_with_history(request: ChatRequest):
+@app.post("/stream", tags=["RAG"], summary="Streaming yanıt", dependencies=auth)
+def stream_answer(request: AskRequest):
     """
-    Sohbet geçmişini dikkate alarak soruyu yanıtlar.
-    Önceki sorularla tutarlı cevap üretir.
+    Yanıtı parça parça düz metin olarak döndürür (`text/plain`,
+    chunked transfer). İstemci yanıtı okudukça görüntüleyebilir.
     """
-    if vector_store.count() == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Henüz hiç doküman yüklenmemiş. Önce /upload ile doküman yükleyin.",
-        )
-
-    logger.info(
-        "Sohbet sorusu: '%s' (geçmiş: %d mesaj)",
-        request.question[:80], len(request.history),
+    _require_documents()
+    try:
+        chunks = vector_store.similarity_search(query=request.question, k=request.k)
+    except Exception as e:
+        raise _server_error("Arama", e)
+    return StreamingResponse(
+        rag_chain.stream_answer(request.question, chunks),
+        media_type="text/plain; charset=utf-8",
     )
 
+
+@app.post("/suggest_questions", tags=["RAG"],
+          summary="Doküman için soru önerileri üret", dependencies=auth)
+def suggest_questions(request: SuggestRequest):
+    """Seçilen dokümanın içeriğinden 3 örnek soru üretir."""
+    _require_document(request.document_name)
+    chunks = vector_store.get_chunks(source=request.document_name)
     try:
-        chunks = vector_store.similarity_search(
-            query=request.question,
-            k=request.k,
-        )
-        result = rag_chain.chat_with_history(
-            question=request.question,
-            history=request.history,
-            retrieved_chunks=chunks,
-        )
-        return ChatResponse(
-            answer=result["answer"],
-            sources=result["sources"],
-            history=result["history"],
-        )
+        questions = rag_chain.suggest_questions(chunks)
     except Exception as e:
-        logger.error("Sohbet hatası: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Yanıt üretilemedi: {e}")
+        raise _server_error("Soru önerisi", e)
+    return {"questions": questions, "document_name": request.document_name}
 
 
-# ── 4) POST /summarize — Doküman Özetleme ──────────────────────────
-
-@app.post(
-    "/summarize",
-    tags=["RAG"],
-    summary="Doküman özetle",
-)
-async def summarize_document(request: SummarizeRequest):
-    """
-    Belirtilen dokümanı veya tüm dokümanları özetler.
-
-    - `document_name` verilirse yalnızca o doküman özetlenir.
-    - `document_name` boş bırakılırsa tüm yüklü dokümanlar özetlenir.
-    """
-    if vector_store.count() == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Henüz hiç doküman yüklenmemiş. Önce /upload ile doküman yükleyin.",
-        )
-
-    try:
-        if request.document_name:
-            # ── Belirli dokümanı özetle ──
-            logger.info("Doküman özetleniyor: '%s'", request.document_name)
-
-            # Dokümanın var olup olmadığını kontrol et
-            available_docs = vector_store.get_document_list()
-            if request.document_name not in available_docs:
-                raise HTTPException(
-                    status_code=404,
-                    detail=(
-                        f"'{request.document_name}' adlı doküman bulunamadı. "
-                        f"Yüklü dokümanlar: {', '.join(available_docs)}"
-                    ),
-                )
-
-            chunks = _get_chunks_for_document(request.document_name)
-        else:
-            # ── Tüm dokümanları özetle ──
-            logger.info("Tüm dokümanlar özetleniyor")
-            chunks = _get_all_chunks()
-
-        if not chunks:
-            raise HTTPException(
-                status_code=404,
-                detail="Özetlenecek chunk bulunamadı.",
-            )
-
-        summary = rag_chain.summarize_document(chunks)
-        return {"summary": summary}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Özetleme hatası: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Özet oluşturulamadı: {e}")
-
-
-# ── 5) POST /stream — Streaming Yanıt ──────────────────────────────
-
-@app.post(
-    "/stream",
-    tags=["RAG"],
-    summary="Streaming yanıt",
-)
-async def stream_answer(request: AskRequest):
-    """
-    Soruyu yanıtlar ve yanıtı token token döndürür (Server-Sent Events).
-
-    Bu endpoint özellikle frontend'de gerçek zamanlı metin gösterimi
-    için kullanılır.
-    """
-    if vector_store.count() == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Henüz hiç doküman yüklenmemiş.",
-        )
-
-    logger.info("Streaming yanıt başlıyor: '%s'", request.question[:80])
-
-    chunks = vector_store.similarity_search(
-        query=request.question,
-        k=request.k,
-    )
-
-    def generate():
-        for token in rag_chain.stream_answer(request.question, chunks):
-            yield token
-
-    return StreamingResponse(generate(), media_type="text/plain")
-
-
-# ── 6) GET /documents — Yüklü Doküman Listesi ─────────────────────
-
-@app.get(
-    "/documents",
-    tags=["Doküman"],
-    summary="Yüklü doküman listesi",
-)
-async def list_documents():
-    """
-    Vektör veritabanına yüklenmiş dokümanların benzersiz adlarını döndürür.
-    """
-    documents = vector_store.get_document_list()
-
-    logger.info("Doküman listesi sorgulandı: %d doküman", len(documents))
-
+@app.get("/documents", tags=["Doküman"], summary="Yüklü doküman listesi", dependencies=auth)
+def list_documents():
+    """Doküman adlarını ve her birinin aktiflik/chunk bilgisini döndürür."""
+    details = vector_store.get_document_details()
     return {
-        "documents": documents,
-        "total_documents": len(documents),
+        "documents": [d["name"] for d in details],
+        "details": details,
+        "total_documents": len(details),
         "total_chunks": vector_store.count(),
     }
 
 
-# ── 7) DELETE /documents — Koleksiyonu Temizleme ──────────────────
-
-@app.delete(
-    "/documents",
-    tags=["Doküman"],
-    summary="Tüm dokümanları sil",
-)
-async def delete_all_documents():
-    """
-    Vektör veritabanındaki tüm dokümanları ve chunk'ları kalıcı olarak siler.
-
-    ⚠️ Bu işlem geri alınamaz!
-    """
+@app.delete("/documents", tags=["Doküman"], summary="Tüm dokümanları sil", dependencies=auth)
+def delete_all_documents():
+    """Tüm dokümanları ve chunk'ları kalıcı olarak siler. ⚠️ Geri alınamaz!"""
     chunk_count = vector_store.count()
     doc_count = len(vector_store.get_document_list())
-
     vector_store.delete_collection()
-
-    logger.warning(
-        "🗑️ Koleksiyon silindi: %d doküman, %d chunk",
-        doc_count, chunk_count,
-    )
-
+    logger.warning("🗑️ Koleksiyon silindi: %d doküman, %d chunk", doc_count, chunk_count)
     return {
         "status": "success",
         "message": "Tüm dokümanlar başarıyla silindi.",
@@ -598,186 +430,76 @@ async def delete_all_documents():
     }
 
 
-# ── 8) GET /health — Sistem Sağlık Kontrolü ────────────────────────
+@app.delete("/documents/{filename}", tags=["Doküman"],
+            summary="Tek dokümanı sil", dependencies=auth)
+def delete_document(filename: str):
+    """Bir dokümanın tüm chunk'larını kalıcı olarak siler."""
+    _require_document(filename)
+    deleted = vector_store.delete_document(filename)
+    return {
+        "status": "success",
+        "filename": filename,
+        "deleted_chunks": deleted,
+        "message": f"'{filename}' silindi.",
+    }
 
-@app.get(
-    "/health",
-    response_model=HealthResponse,
-    tags=["Sistem"],
-    summary="Sağlık kontrolü",
-)
-async def health_check():
-    """
-    API'nin çalışır durumda olduğunu, veritabanı bağlantısının
-    sağlıklı olduğunu ve temel metrikleri döndürür.
-    """
-    uptime = time.time() - _start_time
 
+@app.post("/toggle_document/{filename}", tags=["Doküman"],
+          summary="Dokümanı aktif/pasif yap", dependencies=auth)
+def toggle_document(filename: str):
+    """Dokümanın aktiflik durumunu tersine çevirir. Pasif dokümanlar aramaya katılmaz."""
+    details = {d["name"]: d for d in vector_store.get_document_details()}
+    if filename not in details:
+        raise HTTPException(status_code=404, detail=f"'{filename}' adlı doküman bulunamadı.")
+
+    new_active = not details[filename]["active"]
+    vector_store.set_document_active(filename, new_active)
+    status_text = "aktif" if new_active else "pasif"
+    logger.info("Doküman %s yapıldı: %s", status_text, filename)
+    return {
+        "status": "success",
+        "filename": filename,
+        "active": new_active,
+        "message": f"'{filename}' artık {status_text}.",
+    }
+
+
+@app.get("/preview/{filename}", tags=["Doküman"], summary="Doküman önizlemesi", dependencies=auth)
+def preview_document(filename: str):
+    """Dokümanın ilk 5000 karakterini döndürür."""
+    _require_document(filename)
+    chunks = vector_store.get_chunks(source=filename)
+    full_text = "\n\n".join(c["text"] for c in chunks if c.get("text"))
+    return {
+        "filename": filename,
+        "preview": full_text[:5000],
+        "total_chars": len(full_text),
+        "truncated": len(full_text) > 5000,
+    }
+
+
+@app.get("/health", response_model=HealthResponse, tags=["Sistem"], summary="Sağlık kontrolü")
+def health_check(response: Response):
+    """
+    API ve veritabanı bağlantısının durumunu döndürür (kimlik doğrulama
+    gerektirmez). Sorun varsa 503 döner; Docker healthcheck bunu algılar.
+    """
     try:
         total_chunks = vector_store.count()
         total_documents = len(vector_store.get_document_list())
         status = "healthy"
     except Exception as e:
         logger.error("Sağlık kontrolü başarısız: %s", e)
-        status = "unhealthy"
-        total_chunks = 0
-        total_documents = 0
+        status, total_chunks, total_documents = "unhealthy", 0, 0
+        response.status_code = 503
 
     return HealthResponse(
         status=status,
         total_documents=total_documents,
         total_chunks=total_chunks,
-        uptime_seconds=round(uptime, 2),
+        uptime_seconds=round(time.time() - _start_time, 2),
     )
 
-
-@app.get("/debug")
-async def debug_info():
-    from config import EMBEDDING_MODEL
-    return {"EMBEDDING_MODEL": EMBEDDING_MODEL}
-
-
-# ── 9) POST /toggle_document/{filename} — Aktif/Pasif Yapma ───────
-
-@app.post(
-    "/toggle_document/{filename}",
-    tags=["Doküman"],
-    summary="Dokümanı aktif/pasif yap",
-)
-async def toggle_document(filename: str):
-    """Dokümanın active metadata alanını tersine çevirir."""
-    try:
-        available_docs = vector_store.get_document_list()
-        if filename not in available_docs:
-            raise HTTPException(
-                status_code=404,
-                detail=f"'{filename}' adlı doküman bulunamadı.",
-            )
-
-        all_data = vector_store.collection.get(
-            where={"source": filename},
-            include=["metadatas"],
-        )
-        ids = all_data.get("ids", [])
-        metadatas = all_data.get("metadatas", [])
-
-        if not ids:
-            raise HTTPException(status_code=404, detail="Chunk bulunamadı.")
-
-        current_active = metadatas[0].get("active", True) if metadatas else True
-        new_active = not current_active
-
-        new_metadatas = []
-        for meta in metadatas:
-            updated = dict(meta) if meta else {}
-            updated["active"] = new_active
-            new_metadatas.append(updated)
-
-        vector_store.collection.update(ids=ids, metadatas=new_metadatas)
-
-        status_text = "aktif" if new_active else "pasif"
-        logger.info("Doküman %s yapıldı: %s", status_text, filename)
-
-        return {
-            "status": "success",
-            "filename": filename,
-            "active": new_active,
-            "message": f"'{filename}' artık {status_text}.",
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Toggle hatası: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Toggle hatası: {e}")
-
-
-# ── 10) GET /preview/{filename} — Doküman Önizleme ────────────────
-
-@app.get(
-    "/preview/{filename}",
-    tags=["Doküman"],
-    summary="Doküman önizlemesi",
-)
-async def preview_document(filename: str):
-    """Dokümanın chunk'larından ilk 5000 karakteri döndürür."""
-    try:
-        available_docs = vector_store.get_document_list()
-        if filename not in available_docs:
-            raise HTTPException(
-                status_code=404,
-                detail=f"'{filename}' adlı doküman bulunamadı.",
-            )
-
-        chunks = _get_chunks_for_document(filename)
-        if not chunks:
-            raise HTTPException(status_code=404, detail="Chunk bulunamadı.")
-
-        full_text = "\n\n".join(c["text"] for c in chunks if c.get("text"))
-        preview_text = full_text[:5000]
-
-        logger.info("Önizleme: %s (%d karakter)", filename, len(preview_text))
-        return {
-            "filename": filename,
-            "preview": preview_text,
-            "total_chars": len(full_text),
-            "truncated": len(full_text) > 5000,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Önizleme hatası: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Önizleme hatası: {e}")
-
-
-# ── 11) POST /suggest_questions — Soru Önerisi Üretme ─────────────
-
-class SuggestRequest(BaseModel):
-    """POST /suggest_questions isteği için gövde modeli."""
-    document_name: str = Field(..., min_length=1)
-
-
-@app.post(
-    "/suggest_questions",
-    tags=["RAG"],
-    summary="Doküman için soru önerileri üret",
-)
-async def suggest_questions(request: SuggestRequest):
-    """Seçilen dokümanın içeriğinden LLM ile 3 örnek soru üretir."""
-    try:
-        chunks = _get_chunks_for_document(request.document_name)
-        if not chunks:
-            raise HTTPException(
-                status_code=404,
-                detail=f"'{request.document_name}' için chunk bulunamadı.",
-            )
-
-        content = "\n\n".join(c["text"] for c in chunks[:10])[:8000]
-
-        prompt = (
-            "Bu doküman hakkında kullanıcının sorabileceği, içerikle doğrudan ilgili "
-            "3 farklı ve özgün soru üret. Soruları Türkçe yaz.\n"
-            "Sadece soruları listele, başka hiçbir şey yazma.\n"
-            "Her soruyu ayrı satıra yaz, numara veya tire kullanma.\n\n"
-            f"Doküman İçeriği:\n{content}"
-        )
-
-        import google.generativeai as genai
-        from config import LLM_MODEL, LLM_TEMPERATURE
-
-        model = genai.GenerativeModel(model_name=LLM_MODEL)
-        response = model.generate_content(prompt)
-        questions = [
-            q.strip() for q in response.text.strip().split("\n") if q.strip()
-        ][:3]
-
-        logger.info("Soru önerileri üretildi: %s", request.document_name)
-        return {"questions": questions, "document_name": request.document_name}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Soru önerisi hatası: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Soru önerisi hatası: {e}")
 
 # =====================================================================
 # UYGULAMA BAŞLATMA
@@ -786,14 +508,5 @@ async def suggest_questions(request: SuggestRequest):
 if __name__ == "__main__":
     import uvicorn
 
-    logger.info(
-        "🚀 Document Chat API başlatılıyor: http://%s:%d",
-        BACKEND_HOST, BACKEND_PORT,
-    )
-
-    uvicorn.run(
-        "main:app",
-        host=BACKEND_HOST,
-        port=BACKEND_PORT,
-        reload=True,
-    )
+    logger.info("🚀 Document Chat API başlatılıyor: http://%s:%d", BACKEND_HOST, BACKEND_PORT)
+    uvicorn.run("main:app", host=BACKEND_HOST, port=BACKEND_PORT, reload=BACKEND_RELOAD)

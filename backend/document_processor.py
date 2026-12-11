@@ -7,7 +7,7 @@ ve RAG pipeline'ına beslenecek küçük metin parçalarına (chunk) böler.
 Desteklenen formatlar:
   • .txt  — Düz metin dosyaları
   • .pdf  — PyMuPDF (fitz) ile sayfa sayfa okuma
-  • .doc  — PyMuPDF (fitz) ile okuma (ikili Word formatı)
+  • .doc  — antiword ile okuma (ikili Word formatı; antiword kurulu olmalı)
   • .docx — python-docx ile paragraf paragraf okuma
 
 Sınıf: DocumentProcessor
@@ -25,6 +25,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
+import subprocess
 import uuid
 from typing import Dict, List, Optional
 
@@ -180,36 +182,52 @@ class DocumentProcessor:
     @staticmethod
     def _read_doc(file_path: str) -> str:
         """
-        Eski Word (.doc) formatını PyMuPDF ile okur.
+        Eski Word (.doc) formatını `antiword` komut satırı aracıyla okur.
 
-        PyMuPDF 1.23+ sürümleri .doc dosyalarını da açabilir.
-        Eğer açılamazsa anlamlı bir hata mesajı verir.
+        PyMuPDF'in açık kaynak sürümü ikili .doc dosyalarını açamaz.
+        Docker imajında antiword kuruludur; manuel kurulumda
+        `apt install antiword` / `brew install antiword` gerekir.
         """
-        try:
-            with fitz.open(file_path) as doc:
-                pages_text: List[str] = []
-                for page in doc:
-                    text = page.get_text("text")
-                    if text.strip():
-                        pages_text.append(text)
-            return "\n\n".join(pages_text)
-        except Exception as e:
+        antiword = shutil.which("antiword")
+        if not antiword:
             raise DocumentReadError(
-                f".doc dosyası okunamadı: {e}. "
-                "Bu format sınırlı destek sunar; mümkünse dosyayı "
-                ".docx veya .pdf olarak dönüştürmeyi deneyin."
+                ".doc dosyaları için sunucuda 'antiword' kurulu değil. "
+                "Dosyayı .docx veya .pdf olarak kaydedip tekrar deneyin."
+            )
+        try:
+            result = subprocess.run(
+                [antiword, "-w", "0", file_path],
+                capture_output=True,
+                timeout=60,
+                check=True,
+            )
+        except subprocess.CalledProcessError as e:
+            stderr = e.stderr.decode("utf-8", errors="replace").strip()
+            raise DocumentReadError(
+                f".doc dosyası okunamadı ({stderr or 'bilinmeyen hata'}). "
+                "Dosyayı .docx veya .pdf olarak kaydedip tekrar deneyin."
             ) from e
+        except subprocess.TimeoutExpired as e:
+            raise DocumentReadError(".doc dosyası okunurken zaman aşımı oluştu.") from e
+        return result.stdout.decode("utf-8", errors="replace")
 
     @staticmethod
     def _read_docx(file_path: str) -> str:
         """
         DOCX dosyasını python-docx ile paragraf paragraf okur.
 
-        Boş paragraflar atlanır, geri kalanlar satır sonu ile birleştirilir.
+        Boş paragraflar atlanır; paragraflar boş satırla ayrılır ki
+        chunk_text aşamasında paragraf sınırları bölme noktası olsun.
+        Tablo hücrelerindeki metin de eklenir.
         """
         doc = DocxDocument(file_path)
         paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-        return "\n".join(paragraphs)
+        for table in doc.tables:
+            for row in table.rows:
+                cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                if cells:
+                    paragraphs.append(" | ".join(cells))
+        return "\n\n".join(paragraphs)
 
     # ================================================================
     # 2) METİN TEMİZLEME
@@ -223,8 +241,9 @@ class DocumentProcessor:
         Uygulanan adımlar (sırasıyla):
           1. Unicode NBSP (\\xa0) ve benzeri boşlukları normal boşluğa çevir
           2. Satır içi fazla boşlukları tek boşluğa indir
-          3. Üç veya daha fazla ardışık satır sonunu ikiye indir
-          4. Tamamen boş satırları kaldır
+          3. Satır başı/sonundaki boşlukları kırp
+          4. Üç veya daha fazla ardışık satır sonunu ikiye indir
+             (tek boş satır paragraf ayracı olarak korunur)
           5. Baş ve sondaki boşlukları temizle
 
         Args:
@@ -247,13 +266,12 @@ class DocumentProcessor:
         # 2 — Satır içi çoklu boşlukları tek boşluğa indir
         text = re.sub(r"[^\S\n]+", " ", text)
 
-        # 3 — 3+ ardışık satır sonunu 2'ye indir (paragraf ayracı olarak kalsın)
-        text = re.sub(r"\n{3,}", "\n\n", text)
+        # 3 — Her satırın baş/son boşluklarını kırp (boş satırlar "" olur)
+        text = "\n".join(line.strip() for line in text.splitlines())
 
-        # 4 — Tamamen boş (sadece whitespace) satırları kaldır
-        lines = text.splitlines()
-        cleaned_lines = [line.strip() for line in lines if line.strip()]
-        text = "\n".join(cleaned_lines)
+        # 4 — 3+ ardışık satır sonunu 2'ye indir: paragraf ayracı korunur,
+        #     chunk_text aşamasında doğal bölme noktası olarak kullanılır
+        text = re.sub(r"\n{3,}", "\n\n", text)
 
         # 5 — Baş ve sondaki boşluklar
         return text.strip()
@@ -289,6 +307,7 @@ class DocumentProcessor:
               - text      (str):  Chunk metni
               - source    (str):  Kaynak dosya adı (metadata'dan)
               - page      (int):  Sayfa numarası — yalnızca PDF için (metadata'dan)
+              - chunk_index (int): Chunk'ın bu metin içindeki sırası
               - …diğer metadata alanları
 
         Örnekler:
@@ -331,10 +350,26 @@ class DocumentProcessor:
                 chunks.append(self._build_chunk(chunk_text, base_metadata))
 
             # ── Sonraki başlangıç: overlap kadar geri git ──
-            step = actual_end - start
-            start += max(step - self.chunk_overlap, 1)
+            next_start = max(actual_end - self.chunk_overlap, start + 1)
+            start = self._snap_to_word_start(text, next_start, actual_end)
 
+        for index, chunk in enumerate(chunks):
+            chunk["chunk_index"] = index
         return chunks
+
+    @staticmethod
+    def _snap_to_word_start(text: str, pos: int, limit: int) -> int:
+        """
+        Overlap başlangıcını kelime ortasından bir sonraki kelimenin
+        başına kaydırır. `limit` (önceki chunk'ın sonu) aşılmaz.
+        """
+        if pos <= 0 or text[pos - 1].isspace():
+            return pos
+        while pos < limit and not text[pos].isspace():
+            pos += 1
+        while pos < limit and text[pos].isspace():
+            pos += 1
+        return pos
 
     # ── Yardımcı: En iyi bölme noktasını bul ───────────────────────
 
@@ -473,6 +508,10 @@ class DocumentProcessor:
                 }
                 page_chunks = self.chunk_text(cleaned, metadata)
                 all_chunks.extend(page_chunks)
+
+        # Sayfalar arası sıralamayı korumak için indeksi doküman genelinde ver
+        for index, chunk in enumerate(all_chunks):
+            chunk["chunk_index"] = index
 
         logger.info(
             "%s (PDF, %d sayfa) → %d chunk üretildi",
