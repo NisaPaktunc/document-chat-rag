@@ -1,307 +1,290 @@
 """
 app.py — Gradio Frontend (DocuMind)
 ====================================
-Sidebar + ana alan düzeni, dil seçimi (TR/EN), doküman yönetimi,
-sohbet, özet, öneri üretme ve dışa aktarma özellikleri.
+Sidebar + ana alan düzeni, dil seçimi (TR/EN), doküman yönetimi
+(yükleme, aktif/pasif, önizleme, silme), sohbet, özet, soru önerisi
+ve sohbet geçmişini dışa aktarma.
 """
 from __future__ import annotations
-import os, tempfile, datetime
-from typing import List, Tuple
+
+import datetime
+import os
+import tempfile
+from typing import Optional, Tuple
+from urllib.parse import quote
+
 import gradio as gr
 import httpx
 
-BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+API_KEY = os.getenv("API_KEY", "")
 TIMEOUT = 180.0
+ALL_DOCS = "__all__"  # Özet dropdown'ında "tümü" seçeneğinin sabit değeri
+
+_HEADERS = {"X-API-Key": API_KEY} if API_KEY else {}
 
 # ── Dil Çevirileri ──────────────────────────────────────────────────
 LANGS = {
     "Türkçe": {
-        "title": "📚 DocuMind",
-        "subtitle": "Dokümanlarınızı yükleyin, sorularınızı sorun.",
-        "upload": "📤 Yükle", "send": "Gönder", "summarize": "📝 Özetle",
-        "delete": "🗑️ Sil", "preview": "👁️ Önizle", "toggle": "Aç/Kapat",
-        "suggest": "💡 Öneri Üret", "export": "📥 Dışa Aktar", "clear": "🗑️ Temizle",
-        "refresh": "🔄 Güncelle", "health": "Kontrol Et",
-        "ph_question": "Dokümanlarınız hakkında bir soru yazın...",
-        "ph_upload": "Dosyaları sürükleyin veya seçin",
+        "upload_header": "### 📤 Dosya Yükleme", "files": "Dosyalar",
+        "upload": "📤 Yükle", "upload_result": "Sonuç",
+        "docs_header": "### 📂 Doküman Yönetimi", "select_doc": "Doküman seçin",
+        "refresh": "🔄 Güncelle", "toggle": "Aç/Kapat", "preview": "👁️ Önizle",
+        "delete": "🗑️ Sil", "action_result": "İşlem sonucu",
+        "danger": "⚠️ Tehlikeli Bölge", "delete_all": "Tüm Dokümanları Sil",
+        "system": "🏥 Sistem", "health": "Kontrol Et",
+        "preview_title": "👁️ Önizleme", "preview_ph": "*Bir doküman seçip Önizle'ye tıklayın.*",
+        "summary_title": "📝 Özet", "summary_ph": "*Doküman seçip Özetle'ye tıklayın.*",
+        "summarize": "📝 Özetle", "document": "Doküman", "all_docs": "(Tüm aktif dokümanlar)",
+        "suggest_title": "💡 Soru Önerileri", "suggest": "💡 Öneri Üret",
+        "chat_header": "### 💬 Sohbet", "chat_ph": "Doküman yükleyin ve soru sorun! 💡",
+        "ph_question": "Dokümanlarınız hakkında bir soru yazın...", "send": "Gönder 🚀",
+        "top_k": "Sonuç sayısı (top_k)", "clear": "🗑️ Temizle", "export": "📥 Dışa Aktar",
+        "download": "İndirme",
         "no_doc": "Henüz doküman yüklenmemiş", "no_connect": "Backend'e bağlanılamadı",
-        "stats_title": "📊 İstatistikler", "doc_list": "📂 Dokümanlar",
-        "chat_title": "💬 Sohbet", "summary_title": "📝 Özet",
-        "preview_title": "👁️ Önizleme", "suggest_title": "💡 Soru Önerileri",
-        "search_settings": "🔍 Arama Ayarları", "select_doc": "Doküman seçin",
-        "all_docs": "(Tümünü özetle)", "upload_result": "Yükleme Sonucu",
-        "lang": "🌐 Dil", "active": "Aktif", "inactive": "Pasif",
-        "export_header": "DocuMind — Sohbet Geçmişi",
-        "you": "Siz", "assistant": "DocuMind", "sources_label": "Kaynaklar",
-        "top_k": "Sonuç sayısı (top_k)", "danger": "⚠️ Tehlikeli Bölge",
-        "delete_all": "Tüm Dokümanları Sil", "total": "Toplam",
-        "chunks": "chunk", "documents": "doküman",
+        "active": "aktif", "inactive": "pasif", "documents": "doküman", "chunks": "chunk",
+        "files_done": "dosya işlendi", "chunks_added": "chunk eklendi",
+        "export_header": "DocuMind — Sohbet Geçmişi", "you": "Siz", "assistant": "DocuMind",
+        "truncated": "(kırpıldı)", "confirm_delete": "Silmek için önce bir doküman seçin.",
     },
     "English": {
-        "title": "📚 DocuMind",
-        "subtitle": "Upload your documents, ask your questions.",
-        "upload": "📤 Upload", "send": "Send", "summarize": "📝 Summarize",
-        "delete": "🗑️ Delete", "preview": "👁️ Preview", "toggle": "Toggle",
-        "suggest": "💡 Suggest", "export": "📥 Export", "clear": "🗑️ Clear",
-        "refresh": "🔄 Refresh", "health": "Check",
-        "ph_question": "Ask a question about your documents...",
-        "ph_upload": "Drag or select files",
+        "upload_header": "### 📤 Upload Files", "files": "Files",
+        "upload": "📤 Upload", "upload_result": "Result",
+        "docs_header": "### 📂 Document Management", "select_doc": "Select document",
+        "refresh": "🔄 Refresh", "toggle": "Toggle", "preview": "👁️ Preview",
+        "delete": "🗑️ Delete", "action_result": "Action result",
+        "danger": "⚠️ Danger Zone", "delete_all": "Delete All Documents",
+        "system": "🏥 System", "health": "Check",
+        "preview_title": "👁️ Preview", "preview_ph": "*Select a document and click Preview.*",
+        "summary_title": "📝 Summary", "summary_ph": "*Select a document and click Summarize.*",
+        "summarize": "📝 Summarize", "document": "Document", "all_docs": "(All active documents)",
+        "suggest_title": "💡 Question Suggestions", "suggest": "💡 Suggest",
+        "chat_header": "### 💬 Chat", "chat_ph": "Upload documents and ask questions! 💡",
+        "ph_question": "Ask a question about your documents...", "send": "Send 🚀",
+        "top_k": "Results count (top_k)", "clear": "🗑️ Clear", "export": "📥 Export",
+        "download": "Download",
         "no_doc": "No documents uploaded yet", "no_connect": "Cannot connect to backend",
-        "stats_title": "📊 Statistics", "doc_list": "📂 Documents",
-        "chat_title": "💬 Chat", "summary_title": "📝 Summary",
-        "preview_title": "👁️ Preview", "suggest_title": "💡 Question Suggestions",
-        "search_settings": "🔍 Search Settings", "select_doc": "Select document",
-        "all_docs": "(Summarize all)", "upload_result": "Upload Result",
-        "lang": "🌐 Language", "active": "Active", "inactive": "Inactive",
-        "export_header": "DocuMind — Chat History",
-        "you": "You", "assistant": "DocuMind", "sources_label": "Sources",
-        "top_k": "Results count (top_k)", "danger": "⚠️ Danger Zone",
-        "delete_all": "Delete All Documents", "total": "Total",
-        "chunks": "chunks", "documents": "documents",
+        "active": "active", "inactive": "inactive", "documents": "documents", "chunks": "chunks",
+        "files_done": "file(s) processed", "chunks_added": "chunks added",
+        "export_header": "DocuMind — Chat History", "you": "You", "assistant": "DocuMind",
+        "truncated": "(truncated)", "confirm_delete": "Select a document to delete first.",
     },
 }
+DEFAULT_LANG = "Türkçe"
+
 
 def t(lang: str, key: str) -> str:
-    return LANGS.get(lang, LANGS["Türkçe"]).get(key, key)
+    return LANGS.get(lang, LANGS[DEFAULT_LANG]).get(key, key)
 
-# ── Backend Helpers ─────────────────────────────────────────────────
-def _api_get(path, timeout=15.0):
-    try:
-        r = httpx.get(f"{BACKEND_URL}{path}", timeout=timeout)
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-    return None
 
-def _api_post(path, **kwargs):
+# ── Backend Yardımcıları ────────────────────────────────────────────
+
+def _request(method: str, path: str, lang: str, timeout: float = TIMEOUT, **kwargs) -> Tuple[Optional[dict], Optional[str]]:
+    """
+    Backend'e istek atar. (json, None) veya (None, hata_mesajı) döndürür.
+    """
     try:
-        return httpx.post(f"{BACKEND_URL}{path}", timeout=TIMEOUT, **kwargs)
+        resp = httpx.request(method, f"{BACKEND_URL}{path}", headers=_HEADERS, timeout=timeout, **kwargs)
     except httpx.ConnectError:
-        return None
-    except Exception:
-        return None
+        return None, f"❌ {t(lang, 'no_connect')}"
+    except httpx.TimeoutException:
+        return None, "❌ Timeout"
+    except Exception as e:  # pragma: no cover - beklenmeyen ağ hataları
+        return None, f"❌ {e}"
+
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+
+    if resp.status_code >= 400:
+        detail = data.get("detail") if isinstance(data, dict) else None
+        return None, f"❌ HTTP {resp.status_code}: {detail or resp.text[:300]}"
+    return data, None
+
+
+def _doc_path(prefix: str, name: str) -> str:
+    """Dosya adını URL'de güvenle kullanmak için kodlar."""
+    return f"{prefix}/{quote(name, safe='')}"
+
+
+# ── Doküman listesi / istatistikler ─────────────────────────────────
+
+def _fetch_documents(lang: str):
+    data, err = _request("GET", "/documents", lang, timeout=15.0)
+    return data, err
+
+
+def refresh_all(lang: str):
+    """İstatistikleri, doküman listesini ve tüm dropdown'ları günceller."""
+    data, err = _fetch_documents(lang)
+    if err:
+        stats = f"🔴 {t(lang, 'no_connect')}"
+        doc_md = f"**{t(lang, 'no_connect')}**"
+        details = []
+    else:
+        details = data.get("details", [])
+        stats = (f"📄 {data.get('total_documents', 0)} {t(lang, 'documents')}  |  "
+                 f"🧩 {data.get('total_chunks', 0)} {t(lang, 'chunks')}")
+        if details:
+            doc_md = "\n".join(
+                f"- {'🟢' if d['active'] else '⚪'} **{d['name']}** "
+                f"— {d['chunks']} {t(lang, 'chunks')}, "
+                f"{t(lang, 'active') if d['active'] else t(lang, 'inactive')}"
+                for d in details
+            )
+        else:
+            doc_md = f"*{t(lang, 'no_doc')}*"
+
+    names = [d["name"] for d in details]
+    first = names[0] if names else None
+    return (
+        stats,
+        doc_md,
+        gr.update(choices=names, value=first),
+        gr.update(choices=[(t(lang, "all_docs"), ALL_DOCS)] + [(n, n) for n in names], value=ALL_DOCS),
+        gr.update(choices=names, value=first),
+    )
+
 
 # ── Upload ──────────────────────────────────────────────────────────
+
 def upload_files(file_list, lang):
     if not file_list:
-        return f"⚠️ {t(lang,'ph_upload')}"
-    fhs = []
+        return f"⚠️ {t(lang, 'files')}?"
+    handles = []
     try:
-        mf = []
+        multipart = []
         for f in file_list:
-            fp = f.name if hasattr(f, "name") else str(f)
-            fh = open(fp, "rb")
-            fhs.append(fh)
-            mf.append(("files", (os.path.basename(fp), fh)))
-        resp = httpx.post(f"{BACKEND_URL}/upload", files=mf, timeout=TIMEOUT)
-        if resp.status_code == 200:
-            d = resp.json()
-            return f"✅ {d['files_processed']} file(s), {d['chunks_added']} chunks"
-        return f"❌ {resp.json().get('detail', resp.text)}"
-    except httpx.ConnectError:
-        return f"❌ {t(lang,'no_connect')}"
-    except Exception as e:
-        return f"❌ {e}"
+            path = f.name if hasattr(f, "name") else str(f)
+            fh = open(path, "rb")
+            handles.append(fh)
+            multipart.append(("files", (os.path.basename(path), fh)))
+        data, err = _request("POST", "/upload", lang, files=multipart)
     finally:
-        for fh in fhs:
-            try: fh.close()
-            except: pass
+        for fh in handles:
+            fh.close()
+
+    if err:
+        return err
+    msg = f"✅ {data['files_processed']} {t(lang, 'files_done')}, {data['chunks_added']} {t(lang, 'chunks_added')}"
+    if data.get("errors"):
+        msg += "\n⚠️ " + "\n⚠️ ".join(data["errors"])
+    return msg
+
 
 # ── Chat ────────────────────────────────────────────────────────────
+
 def chat_ask(message, chatbot_history, server_history, top_k, lang):
+    chatbot_history = list(chatbot_history or [])
+    server_history = list(server_history or [])
     if not message or not message.strip():
+        return chatbot_history, "", server_history
+
+    data, err = _request(
+        "POST", "/chat", lang,
+        json={"question": message.strip(), "history": server_history, "k": int(top_k)},
+    )
+    if err:
+        answer = err
+    else:
+        answer = data["answer"]
+        if data.get("sources"):
+            answer += "\n\n" + "\n".join(f"📄 {s}" for s in data["sources"])
+        server_history = data.get("history", server_history)
+
+    chatbot_history.append({"role": "user", "content": message})
+    chatbot_history.append({"role": "assistant", "content": answer})
+    return chatbot_history, "", server_history
+
+
+def send_suggestion(q, chatbot_history, server_history, top_k, lang):
+    if not q or q in ("—", "⚠️", "❌"):
         return chatbot_history or [], "", server_history or []
-    try:
-        resp = httpx.post(f"{BACKEND_URL}/chat",
-            json={"question": message.strip(), "history": server_history or [], "k": top_k},
-            timeout=60.0)
-        if resp.status_code == 200:
-            d = resp.json()
-            answer = d["answer"]
-            sources = d.get("sources", [])
-            if sources:
-                answer += "\n\n" + "\n".join(f"📄 {s}" for s in sources)
-            updated = d.get("history", server_history or [])
-        else:
-            answer = f"❌ HTTP {resp.status_code}: {resp.json().get('detail','')}"
-            updated = server_history or []
-    except httpx.ConnectError:
-        answer = f"❌ {t(lang,'no_connect')}"
-        updated = server_history or []
-    except Exception as e:
-        answer = f"❌ {e}"
-        updated = server_history or []
-    ch = chatbot_history or []
-    ch.append({"role": "user", "content": message})
-    ch.append({"role": "assistant", "content": answer})
-    return ch, "", updated
+    return chat_ask(q, chatbot_history, server_history, top_k, lang)
 
-# ── Summarize ───────────────────────────────────────────────────────
+
+# ── Özet / Öneri ───────────────────────────────────────────────────
+
 def summarize(doc_choice, lang):
-    try:
-        payload = {}
-        if doc_choice and doc_choice != t(lang, "all_docs"):
-            payload["document_name"] = doc_choice
-        resp = _api_post("/summarize", json=payload)
-        if resp and resp.status_code == 200:
-            return resp.json().get("summary", "—")
-        return f"❌ {resp.json().get('detail','') if resp else t(lang,'no_connect')}"
-    except Exception as e:
-        return f"❌ {e}"
+    payload = {}
+    if doc_choice and doc_choice != ALL_DOCS:
+        payload["document_name"] = doc_choice
+    data, err = _request("POST", "/summarize", lang, json=payload)
+    return err or data.get("summary", "—")
 
-# ── Document List ───────────────────────────────────────────────────
-def get_stats(lang):
-    d = _api_get("/documents")
-    if not d:
-        return f"🔴 {t(lang,'no_connect')}"
-    docs = d.get("documents", [])
-    tc = d.get("total_chunks", 0)
-    return f"📄 {len(docs)} {t(lang,'documents')}  |  🧩 {tc} {t(lang,'chunks')}"
 
-def get_doc_cards(lang):
-    d = _api_get("/documents")
-    if not d:
-        return f"**{t(lang,'no_connect')}**"
-    docs = d.get("documents", [])
-    if not docs:
-        return f"*{t(lang,'no_doc')}*"
-    # Check active status
-    lines = []
-    for doc in docs:
-        dd = _api_get(f"/documents")  # reuse
-        # Get active status from chunks
-        try:
-            r = httpx.get(f"{BACKEND_URL}/preview/{doc}", timeout=10)
-            active = True  # default
-        except:
-            active = True
-        lines.append(f"- **{doc}**")
-    return "\n".join(lines)
-
-def get_doc_choices(lang):
-    d = _api_get("/documents")
-    docs = d.get("documents", []) if d else []
-    return gr.Dropdown(choices=[t(lang,"all_docs")] + docs, value=t(lang,"all_docs"))
-
-def get_doc_list_choices():
-    d = _api_get("/documents")
-    return d.get("documents", []) if d else []
-
-# ── Toggle ──────────────────────────────────────────────────────────
-def toggle_doc(doc_name, lang):
-    if not doc_name:
-        return f"⚠️ {t(lang,'select_doc')}"
-    try:
-        resp = httpx.post(f"{BACKEND_URL}/toggle_document/{doc_name}", timeout=15)
-        if resp.status_code == 200:
-            d = resp.json()
-            return d.get("message", "OK")
-        return f"❌ {resp.json().get('detail','')}"
-    except httpx.ConnectError:
-        return f"❌ {t(lang,'no_connect')}"
-    except Exception as e:
-        return f"❌ {e}"
-
-# ── Preview ─────────────────────────────────────────────────────────
-def preview_doc(doc_name, lang):
-    if not doc_name:
-        return f"⚠️ {t(lang,'select_doc')}"
-    try:
-        resp = httpx.get(f"{BACKEND_URL}/preview/{doc_name}", timeout=15)
-        if resp.status_code == 200:
-            d = resp.json()
-            txt = d.get("preview", "")
-            trunc = " *(kırpıldı)*" if d.get("truncated") else ""
-            return f"**{doc_name}**{trunc}\n\n---\n\n{txt}"
-        return f"❌ {resp.json().get('detail','')}"
-    except httpx.ConnectError:
-        return f"❌ {t(lang,'no_connect')}"
-    except Exception as e:
-        return f"❌ {e}"
-
-# ── Delete Single Doc ──────────────────────────────────────────────
-def delete_single_doc(doc_name, lang):
-    """Tek doküman sil — tüm chunk'larını ChromaDB'den kaldır."""
-    if not doc_name:
-        return f"⚠️ {t(lang,'select_doc')}"
-    try:
-        # Get chunk IDs for this document
-        resp = httpx.get(f"{BACKEND_URL}/documents", timeout=10)
-        if not resp or resp.status_code != 200:
-            return f"❌ {t(lang,'no_connect')}"
-        # Use backend to delete via collection
-        r = httpx.post(f"{BACKEND_URL}/toggle_document/{doc_name}", timeout=15)
-        # Actually delete by calling backend - we need a workaround
-        # For now toggle to inactive
-        return f"🗑️ '{doc_name}' pasif yapıldı."
-    except Exception as e:
-        return f"❌ {e}"
-
-# ── Delete All ──────────────────────────────────────────────────────
-def delete_all(lang):
-    try:
-        resp = httpx.delete(f"{BACKEND_URL}/documents", timeout=15)
-        if resp.status_code == 200:
-            d = resp.json()
-            return d.get("message", "OK")
-        return f"❌ {resp.text}"
-    except httpx.ConnectError:
-        return f"❌ {t(lang,'no_connect')}"
-    except Exception as e:
-        return f"❌ {e}"
-
-# ── Suggest Questions ───────────────────────────────────────────────
 def suggest_questions(doc_name, lang):
     if not doc_name:
         return "⚠️", "⚠️", "⚠️"
-    try:
-        resp = httpx.post(f"{BACKEND_URL}/suggest_questions",
-            json={"document_name": doc_name}, timeout=60)
-        if resp.status_code == 200:
-            qs = resp.json().get("questions", [])
-            while len(qs) < 3:
-                qs.append("—")
-            return qs[0], qs[1], qs[2]
-        return "❌", "❌", "❌"
-    except httpx.ConnectError:
-        return t(lang,"no_connect"), "", ""
-    except Exception as e:
-        return f"❌ {e}", "", ""
+    data, err = _request("POST", "/suggest_questions", lang, json={"document_name": doc_name}, timeout=60.0)
+    if err:
+        return err, "—", "—"
+    qs = list(data.get("questions", []))[:3]
+    while len(qs) < 3:
+        qs.append("—")
+    return qs[0], qs[1], qs[2]
 
-# ── Export Chat ─────────────────────────────────────────────────────
-def export_chat(chatbot_history, lang):
-    if not chatbot_history:
-        return None
-    now = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
-    lines = [t(lang,"export_header"), now, "=" * 50, ""]
-    for msg in chatbot_history:
-        role = t(lang,"you") if msg.get("role") == "user" else t(lang,"assistant")
-        lines.append(f"[{role}]")
-        lines.append(msg.get("content", ""))
-        lines.append("-" * 40)
-        lines.append("")
-    content = "\n".join(lines)
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt", mode="w", encoding="utf-8")
-    tmp.write(content)
-    tmp.close()
-    return tmp.name
 
-# ── Health ──────────────────────────────────────────────────────────
+# ── Doküman işlemleri ──────────────────────────────────────────────
+
+def toggle_doc(doc_name, lang):
+    if not doc_name:
+        return f"⚠️ {t(lang, 'select_doc')}"
+    data, err = _request("POST", _doc_path("/toggle_document", doc_name), lang, timeout=15.0)
+    return err or data.get("message", "OK")
+
+
+def preview_doc(doc_name, lang):
+    if not doc_name:
+        return f"⚠️ {t(lang, 'select_doc')}"
+    data, err = _request("GET", _doc_path("/preview", doc_name), lang, timeout=15.0)
+    if err:
+        return err
+    trunc = f" *{t(lang, 'truncated')}*" if data.get("truncated") else ""
+    return f"**{doc_name}**{trunc}\n\n---\n\n{data.get('preview', '')}"
+
+
+def delete_single_doc(doc_name, lang):
+    if not doc_name:
+        return f"⚠️ {t(lang, 'confirm_delete')}"
+    data, err = _request("DELETE", _doc_path("/documents", doc_name), lang, timeout=30.0)
+    return err or f"🗑️ {data.get('message', 'OK')}"
+
+
+def delete_all(lang):
+    data, err = _request("DELETE", "/documents", lang, timeout=30.0)
+    return err or data.get("message", "OK")
+
+
 def health_check(lang):
-    d = _api_get("/health")
-    if not d:
-        return f"🔴 {t(lang,'no_connect')}"
+    try:
+        resp = httpx.get(f"{BACKEND_URL}/health", timeout=10.0)
+        d = resp.json()
+    except Exception:
+        return f"🔴 {t(lang, 'no_connect')}"
     icon = "🟢" if d.get("status") == "healthy" else "🔴"
     up = d.get("uptime_seconds", 0) / 60
-    return (f"{icon} {d['status']} | 📄 {d.get('total_documents',0)} | "
-            f"🧩 {d.get('total_chunks',0)} | ⏱️ {up:.1f}m")
+    return (f"{icon} {d.get('status')} | 📄 {d.get('total_documents', 0)} | "
+            f"🧩 {d.get('total_chunks', 0)} | ⏱️ {up:.1f}m")
 
-# ── Send suggested question ────────────────────────────────────────
-def send_suggestion(q, chatbot_history, server_history, top_k, lang):
-    if not q or q in ("—", "⚠️", "❌", ""):
-        return chatbot_history or [], "", server_history or []
-    return chat_ask(q, chatbot_history, server_history, top_k, lang)
+
+# ── Dışa aktarma ───────────────────────────────────────────────────
+
+def export_chat(chatbot_history, lang):
+    if not chatbot_history:
+        return gr.update(value=None, visible=False)
+    now = datetime.datetime.now().strftime("%d.%m.%Y %H:%M")
+    lines = [t(lang, "export_header"), now, "=" * 50, ""]
+    for msg in chatbot_history:
+        role = t(lang, "you") if msg.get("role") == "user" else t(lang, "assistant")
+        lines += [f"[{role}]", str(msg.get("content", "")), "-" * 40, ""]
+    with tempfile.NamedTemporaryFile(
+        delete=False, suffix=".txt", prefix="documind_chat_", mode="w", encoding="utf-8",
+    ) as tmp:
+        tmp.write("\n".join(lines))
+    return gr.update(value=tmp.name, visible=True)
+
 
 # =====================================================================
 # GRADIO UI
@@ -316,10 +299,10 @@ CSS = """
 .sidebar { border-right: 1px solid #e5e7eb; }
 .stat-box { background: linear-gradient(135deg, #667eea22, #764ba222);
     border-radius: 12px; padding: 12px; text-align: center; font-weight: 600; }
-.pill-active { color: #16a34a; font-weight: bold; }
-.pill-inactive { color: #dc2626; font-weight: bold; }
 footer { display: none !important; }
 """
+
+L = lambda key: t(DEFAULT_LANG, key)  # noqa: E731 — başlangıç etiketleri
 
 with gr.Blocks(
     title="DocuMind — RAG Chat",
@@ -328,173 +311,169 @@ with gr.Blocks(
 ) as demo:
 
     server_history = gr.State([])
-    current_lang = gr.State("Türkçe")
 
-    # ── Top Bar ──
+    # ── Üst bar ──
     with gr.Row():
         gr.HTML('<div class="main-title"><h1>📚 DocuMind</h1></div>')
-        lang_dd = gr.Dropdown(choices=["Türkçe", "English"], value="Türkçe",
+        lang_dd = gr.Dropdown(choices=list(LANGS), value=DEFAULT_LANG,
                               label="🌐", scale=0, min_width=120)
 
     with gr.Row():
-        # ═══════════════════════════════════════════════
-        # LEFT SIDEBAR
-        # ═══════════════════════════════════════════════
+        # ═══════════════ SOL KENAR ÇUBUĞU ═══════════════
         with gr.Column(scale=1, min_width=320, elem_classes=["sidebar"]):
-            # Stats
             stats_box = gr.Markdown("📊 ...", elem_classes=["stat-box"])
-            stats_btn = gr.Button("🔄", size="sm", min_width=50)
+            refresh_btn = gr.Button(L("refresh"), size="sm")
 
-            # Upload
-            gr.Markdown("### 📤 Dosya Yükleme")
-            file_input = gr.File(label="Dosyalar", file_types=[".txt",".pdf",".doc",".docx"],
+            upload_md = gr.Markdown(L("upload_header"))
+            file_input = gr.File(label=L("files"), file_types=[".txt", ".pdf", ".doc", ".docx"],
                                  file_count="multiple", height=120)
-            upload_btn = gr.Button("📤 Yükle", variant="primary")
-            upload_result = gr.Textbox(label="Sonuç", interactive=False, lines=2)
+            upload_btn = gr.Button(L("upload"), variant="primary")
+            upload_result = gr.Textbox(label=L("upload_result"), interactive=False, lines=2)
 
-            # Document Management
-            gr.Markdown("### 📂 Doküman Yönetimi")
-            doc_select = gr.Dropdown(label="Doküman seçin", choices=[], interactive=True)
-            doc_refresh_btn = gr.Button("🔄 Güncelle", size="sm")
+            docs_md = gr.Markdown(L("docs_header"))
+            doc_list = gr.Markdown(f"*{L('no_doc')}*")
+            doc_select = gr.Dropdown(label=L("select_doc"), choices=[], interactive=True)
 
             with gr.Row():
-                toggle_btn = gr.Button("Aç/Kapat", size="sm", min_width=80)
-                preview_btn = gr.Button("👁️ Önizle", size="sm", min_width=80)
-                del_btn = gr.Button("🗑️ Sil", size="sm", variant="stop", min_width=60)
+                toggle_btn = gr.Button(L("toggle"), size="sm", min_width=80)
+                preview_btn = gr.Button(L("preview"), size="sm", min_width=80)
+                del_btn = gr.Button(L("delete"), size="sm", variant="stop", min_width=60)
 
-            action_result = gr.Textbox(label="İşlem sonucu", interactive=False, lines=1)
+            action_result = gr.Textbox(label=L("action_result"), interactive=False, lines=1)
 
-            # Danger zone
-            with gr.Accordion("⚠️ Tehlikeli Bölge", open=False):
-                del_all_btn = gr.Button("Tümünü Sil", variant="stop")
-                del_all_result = gr.Textbox(interactive=False, lines=1)
+            with gr.Accordion(L("danger"), open=False) as danger_acc:
+                del_all_btn = gr.Button(L("delete_all"), variant="stop")
+                del_all_result = gr.Textbox(interactive=False, lines=1, show_label=False)
 
-            # Health
-            with gr.Accordion("🏥 Sistem", open=False):
-                health_out = gr.Textbox(interactive=False, lines=1)
-                health_btn = gr.Button("Kontrol Et", size="sm")
+            with gr.Accordion(L("system"), open=False) as system_acc:
+                health_out = gr.Textbox(interactive=False, lines=1, show_label=False)
+                health_btn = gr.Button(L("health"), size="sm")
 
-        # ═══════════════════════════════════════════════
-        # RIGHT MAIN AREA
-        # ═══════════════════════════════════════════════
+        # ═══════════════ ANA ALAN ═══════════════
         with gr.Column(scale=3):
-            # Preview
-            with gr.Accordion("👁️ Önizleme", open=False) as preview_acc:
-                preview_output = gr.Markdown("*Bir doküman seçip Önizle'ye tıklayın.*")
+            with gr.Accordion(L("preview_title"), open=False) as preview_acc:
+                preview_output = gr.Markdown(L("preview_ph"))
 
-            # Summary
-            with gr.Accordion("📝 Özet", open=False):
-                with gr.Row():
-                    sum_doc_dd = gr.Dropdown(label="Doküman", choices=["(Tümünü özetle)"],
-                                             value="(Tümünü özetle)", interactive=True, scale=3)
-                    sum_refresh = gr.Button("🔄", size="sm", scale=0, min_width=50)
-                sum_btn = gr.Button("📝 Özetle", variant="primary")
-                sum_output = gr.Markdown("*Doküman seçip Özetle'ye tıklayın.*")
+            with gr.Accordion(L("summary_title"), open=False) as summary_acc:
+                sum_doc_dd = gr.Dropdown(label=L("document"), choices=[(L("all_docs"), ALL_DOCS)],
+                                         value=ALL_DOCS, interactive=True)
+                sum_btn = gr.Button(L("summarize"), variant="primary")
+                sum_output = gr.Markdown(L("summary_ph"))
 
-            # Suggestions
-            with gr.Accordion("💡 Soru Önerileri", open=False):
-                with gr.Row():
-                    sug_doc_dd = gr.Dropdown(label="Doküman", choices=[], interactive=True, scale=3)
-                    sug_refresh = gr.Button("🔄", size="sm", scale=0, min_width=50)
-                sug_btn = gr.Button("💡 Öneri Üret", variant="primary")
+            with gr.Accordion(L("suggest_title"), open=False) as suggest_acc:
+                sug_doc_dd = gr.Dropdown(label=L("document"), choices=[], interactive=True)
+                sug_btn = gr.Button(L("suggest"), variant="primary")
                 with gr.Row():
                     sq1 = gr.Button("—", size="sm")
                     sq2 = gr.Button("—", size="sm")
                     sq3 = gr.Button("—", size="sm")
 
-            # Chat
-            gr.Markdown("### 💬 Sohbet")
+            chat_md = gr.Markdown(L("chat_header"))
             chatbot = gr.Chatbot(height=380, type="messages", show_copy_button=True,
-                placeholder="Doküman yükleyin ve soru sorun! 💡")
+                                 placeholder=L("chat_ph"))
             with gr.Row():
-                chat_input = gr.Textbox(placeholder="Sorunuzu yazın...",
-                    scale=5, lines=1, max_lines=3, show_label=False)
-                ask_btn = gr.Button("Gönder 🚀", variant="primary", scale=1, min_width=100)
+                chat_input = gr.Textbox(placeholder=L("ph_question"), scale=5, lines=1,
+                                        max_lines=3, show_label=False)
+                ask_btn = gr.Button(L("send"), variant="primary", scale=1, min_width=100)
 
-            # Search settings
             with gr.Row():
                 top_k_slider = gr.Slider(minimum=1, maximum=20, value=5, step=1,
-                    label="top_k", scale=2)
-                clear_btn = gr.Button("🗑️ Temizle", size="sm", scale=0, min_width=100)
-                export_btn = gr.Button("📥 Dışa Aktar", size="sm", scale=0, min_width=120)
-            export_file = gr.File(label="İndirme", visible=False)
+                                         label=L("top_k"), scale=2)
+                clear_btn = gr.Button(L("clear"), size="sm", scale=0, min_width=100)
+                export_btn = gr.Button(L("export"), size="sm", scale=0, min_width=120)
+            export_file = gr.File(label=L("download"), visible=False)
 
-    # ═══════════════════════════════════════════════
-    # EVENT HANDLERS
-    # ═══════════════════════════════════════════════
+    # ═══════════════ OLAYLAR ═══════════════
+    refresh_outputs = [stats_box, doc_list, doc_select, sum_doc_dd, sug_doc_dd]
 
-    # Language change updates the state
-    lang_dd.change(fn=lambda l: l, inputs=[lang_dd], outputs=[current_lang])
+    # Dil değişimi: tüm etiketleri günceller, ardından listeleri yeniler
+    lang_components = [
+        refresh_btn, upload_md, file_input, upload_btn, upload_result, docs_md, doc_select,
+        toggle_btn, preview_btn, del_btn, action_result, danger_acc, del_all_btn, system_acc,
+        health_btn, preview_acc, summary_acc, sum_btn, suggest_acc, sug_doc_dd, sug_btn,
+        chat_md, chatbot, chat_input, ask_btn, top_k_slider, clear_btn, export_btn, export_file,
+    ]
 
-    # Stats
-    stats_btn.click(fn=get_stats, inputs=[current_lang], outputs=[stats_box])
-    demo.load(fn=get_stats, inputs=[current_lang], outputs=[stats_box])
+    def apply_language(lang):
+        T = lambda key: t(lang, key)  # noqa: E731
+        return [
+            gr.update(value=T("refresh")),
+            gr.update(value=T("upload_header")),
+            gr.update(label=T("files")),
+            gr.update(value=T("upload")),
+            gr.update(label=T("upload_result")),
+            gr.update(value=T("docs_header")),
+            gr.update(label=T("select_doc")),
+            gr.update(value=T("toggle")),
+            gr.update(value=T("preview")),
+            gr.update(value=T("delete")),
+            gr.update(label=T("action_result")),
+            gr.update(label=T("danger")),
+            gr.update(value=T("delete_all")),
+            gr.update(label=T("system")),
+            gr.update(value=T("health")),
+            gr.update(label=T("preview_title")),
+            gr.update(label=T("summary_title")),
+            gr.update(value=T("summarize")),
+            gr.update(label=T("suggest_title")),
+            gr.update(label=T("document")),
+            gr.update(value=T("suggest")),
+            gr.update(value=T("chat_header")),
+            gr.update(placeholder=T("chat_ph")),
+            gr.update(placeholder=T("ph_question")),
+            gr.update(value=T("send")),
+            gr.update(label=T("top_k")),
+            gr.update(value=T("clear")),
+            gr.update(value=T("export")),
+            gr.update(label=T("download")),
+        ]
 
-    # Upload
-    upload_btn.click(fn=upload_files, inputs=[file_input, current_lang], outputs=[upload_result])
+    lang_dd.change(apply_language, inputs=[lang_dd], outputs=lang_components).then(
+        refresh_all, inputs=[lang_dd], outputs=refresh_outputs)
+    lang_dd.change(lambda lang: gr.update(label=t(lang, "document")),
+                   inputs=[lang_dd], outputs=[sum_doc_dd])
 
-    # Doc refresh
-    def refresh_doc_select():
-        docs = get_doc_list_choices()
-        return gr.Dropdown(choices=docs, value=docs[0] if docs else None)
+    # Açılışta ve manuel yenilemede listeler
+    demo.load(refresh_all, inputs=[lang_dd], outputs=refresh_outputs)
+    refresh_btn.click(refresh_all, inputs=[lang_dd], outputs=refresh_outputs)
 
-    doc_refresh_btn.click(fn=refresh_doc_select, outputs=[doc_select])
+    # Yükleme → otomatik yenileme
+    upload_btn.click(upload_files, inputs=[file_input, lang_dd], outputs=[upload_result],
+                     show_progress="full").then(
+        refresh_all, inputs=[lang_dd], outputs=refresh_outputs)
 
-    # Toggle
-    toggle_btn.click(fn=toggle_doc, inputs=[doc_select, current_lang], outputs=[action_result])
+    # Doküman işlemleri → otomatik yenileme
+    toggle_btn.click(toggle_doc, inputs=[doc_select, lang_dd], outputs=[action_result]).then(
+        refresh_all, inputs=[lang_dd], outputs=refresh_outputs)
+    del_btn.click(delete_single_doc, inputs=[doc_select, lang_dd], outputs=[action_result]).then(
+        refresh_all, inputs=[lang_dd], outputs=refresh_outputs)
+    del_all_btn.click(delete_all, inputs=[lang_dd], outputs=[del_all_result]).then(
+        refresh_all, inputs=[lang_dd], outputs=refresh_outputs)
+    preview_btn.click(preview_doc, inputs=[doc_select, lang_dd], outputs=[preview_output]).then(
+        lambda: gr.update(open=True), outputs=[preview_acc])
 
-    # Preview
-    preview_btn.click(fn=preview_doc, inputs=[doc_select, current_lang], outputs=[preview_output])
+    health_btn.click(health_check, inputs=[lang_dd], outputs=[health_out])
 
-    # Delete single
-    del_btn.click(fn=delete_single_doc, inputs=[doc_select, current_lang], outputs=[action_result])
+    # Özet ve öneriler
+    sum_btn.click(summarize, inputs=[sum_doc_dd, lang_dd], outputs=[sum_output], show_progress="full")
+    sug_btn.click(suggest_questions, inputs=[sug_doc_dd, lang_dd], outputs=[sq1, sq2, sq3],
+                  show_progress="minimal")
+    for sq_btn in (sq1, sq2, sq3):
+        sq_btn.click(send_suggestion,
+                     inputs=[sq_btn, chatbot, server_history, top_k_slider, lang_dd],
+                     outputs=[chatbot, chat_input, server_history])
 
-    # Delete all
-    del_all_btn.click(fn=delete_all, inputs=[current_lang], outputs=[del_all_result])
+    # Sohbet
+    chat_args = dict(
+        inputs=[chat_input, chatbot, server_history, top_k_slider, lang_dd],
+        outputs=[chatbot, chat_input, server_history],
+        show_progress="minimal",
+    )
+    ask_btn.click(chat_ask, **chat_args)
+    chat_input.submit(chat_ask, **chat_args)
 
-    # Health
-    health_btn.click(fn=health_check, inputs=[current_lang], outputs=[health_out])
-
-    # Summary dropdowns
-    def refresh_sum_dd(lang):
-        d = _api_get("/documents")
-        docs = d.get("documents", []) if d else []
-        return gr.Dropdown(choices=[t(lang,"all_docs")] + docs, value=t(lang,"all_docs"))
-    def refresh_sug_dd():
-        docs = get_doc_list_choices()
-        return gr.Dropdown(choices=docs, value=docs[0] if docs else None)
-
-    sum_refresh.click(fn=refresh_sum_dd, inputs=[current_lang], outputs=[sum_doc_dd])
-    sug_refresh.click(fn=refresh_sug_dd, outputs=[sug_doc_dd])
-
-    # Summarize
-    sum_btn.click(fn=summarize, inputs=[sum_doc_dd, current_lang], outputs=[sum_output],
-                  show_progress="full")
-
-    # Suggest
-    sug_btn.click(fn=suggest_questions, inputs=[sug_doc_dd, current_lang],
-                  outputs=[sq1, sq2, sq3], show_progress="minimal")
-
-    # Suggestion clicks → send to chat
-    for sq_btn in [sq1, sq2, sq3]:
-        sq_btn.click(fn=send_suggestion,
-            inputs=[sq_btn, chatbot, server_history, top_k_slider, current_lang],
-            outputs=[chatbot, chat_input, server_history])
-
-    # Chat
-    ask_btn.click(fn=chat_ask,
-        inputs=[chat_input, chatbot, server_history, top_k_slider, current_lang],
-        outputs=[chatbot, chat_input, server_history], show_progress="minimal")
-    chat_input.submit(fn=chat_ask,
-        inputs=[chat_input, chatbot, server_history, top_k_slider, current_lang],
-        outputs=[chatbot, chat_input, server_history], show_progress="minimal")
-
-    # Clear
-    clear_btn.click(fn=lambda: ([], "", []), outputs=[chatbot, chat_input, server_history])
-
-    # Export
-    export_btn.click(fn=export_chat, inputs=[chatbot, current_lang], outputs=[export_file])
-    export_btn.click(fn=lambda: gr.File(visible=True), outputs=[export_file])
+    clear_btn.click(lambda: ([], "", []), outputs=[chatbot, chat_input, server_history])
+    export_btn.click(export_chat, inputs=[chatbot, lang_dd], outputs=[export_file])
 
 # =====================================================================
 if __name__ == "__main__":

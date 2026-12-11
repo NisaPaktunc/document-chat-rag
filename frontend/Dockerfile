@@ -1,5 +1,5 @@
 # ── Stage: Production ─────────────────────────────────────────────
-FROM python:3.11-slim AS production
+FROM python:3.11-slim-bookworm AS production
 
 # Sistem bağımlılıkları
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -9,10 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Çalışma dizini
 WORKDIR /app
 
-# Frontend bağımlılıklarını kur
-RUN pip install --no-cache-dir \
-    gradio==5.25.2 \
-    httpx==0.28.1
+# Frontend bağımlılıklarını kur (backend'den ayrı; Gradio ve google-genai
+# farklı pydantic sürümleri istediği için aynı ortamda kurulamazlar)
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Uygulama kodunu kopyala
 COPY . .
