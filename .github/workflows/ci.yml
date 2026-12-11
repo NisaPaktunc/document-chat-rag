@@ -56,3 +56,21 @@ jobs:
         run: docker build -t document-chat-frontend ./frontend
       - name: antiword kurulu mu?
         run: docker run --rm --entrypoint antiword document-chat-backend -h || test $? -le 1
+      - name: Frontend konteyneri açılıyor mu?
+        run: |
+          docker run -d --name fe -p 7860:7860 -e BACKEND_URL=http://127.0.0.1:9 document-chat-frontend
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:7860/ > /dev/null; then echo "Frontend yanıt veriyor"; exit 0; fi
+            sleep 2
+          done
+          docker logs fe
+          exit 1
+      - name: Backend konteyneri açılıyor mu?
+        run: |
+          docker run -d --name be -p 8000:8000 -e GOOGLE_API_KEY=ci-dummy document-chat-backend
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health; then echo; echo "Backend yanıt veriyor"; exit 0; fi
+            sleep 2
+          done
+          docker logs be
+          exit 1

@@ -1,5 +1,8 @@
 # ── Frontend (Gradio) ──────────────────────────
 gradio==5.25.2
+# huggingface_hub 1.x, Gradio 5'in kullandığı requests bağımlılığını
+# kaldırdı ve API'sini değiştirdi; uyumlu sürümde kalınır.
+huggingface-hub>=0.28.1,<1.0
 
 # ── HTTP İstekleri (Gradio → Backend) ──────────
 httpx==0.28.1
