@@ -1,5 +1,7 @@
 # 📚 Document Chat — Dokümanlarınla Sohbet Et
 
+[![CI](https://github.com/NisaPaktunc/document-chat-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/NisaPaktunc/document-chat-rag/actions/workflows/ci.yml)
+
 > 🎓 **Bu proje, Yapay Zeka ve Teknoloji Akademisi kapsamında geliştirilmiştir.**
 
 PDF, DOCX, DOC ve TXT dokümanlarınızı yükleyin, içerikleri hakkında Türkçe
